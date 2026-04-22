@@ -50,10 +50,16 @@ kit-app-template/
 │       │   └── my_company/viewport_lock/
 │       │       ├── __init__.py
 │       │       └── extension.py
-│       ├── my_company.waypoint_nav/               # Custom ext: waypoint teleport UI overlay
+│       ├── my_company.waypoint_nav/               # Custom ext: waypoint camera switching via WebRTC messages
 │       │   ├── config/extension.toml
 │       │   ├── premake5.lua
 │       │   └── my_company/waypoint_nav/
+│       │       ├── __init__.py
+│       │       └── extension.py
+│       ├── my_company.click_travel/               # Custom ext: click-to-travel via ray-ground intersection
+│       │   ├── config/extension.toml
+│       │   ├── premake5.lua
+│       │   └── my_company/click_travel/
 │       │       ├── __init__.py
 │       │       └── extension.py
 │       └── ...other extensions...
@@ -168,6 +174,8 @@ This pulls in every editor panel extension (Stage, Property, Console, Content Br
 | `omni.kit.manipulator.camera` | Camera navigation (orbit, pan, zoom) |
 | `omni.kit.manipulator.selection` | Click-to-select prims |
 | `my_company.viewport_lock` | Prevents viewport tab from being closed (see below) |
+| `my_company.waypoint_nav` | Scans `/Waypoints` cameras, sends list to browser, handles teleport requests |
+| `my_company.click_travel` | Click-to-travel: ray casts from click to ground plane, animates camera |
 
 ### Settings that make it viewport-only
 
@@ -385,19 +393,112 @@ Further options if performance is still insufficient:
 - Lower stream FPS: `targetFps = 24` in the WebRTC section
 - Disable indirect diffuse: `rtx.indirectDiffuse.enabled = false`
 
+## Scene Traversal System
+
+The viewer streaming app supports two interactive navigation features that work over WebRTC:
+
+1. **Waypoint teleport** — click a button in the browser to instantly switch to a predefined camera viewpoint
+2. **Click-to-travel** — click on the floor in travel mode to smoothly animate the camera to that spot
+
+Both features use a **messaging bridge** between the browser (React) and the Kit app (Python). The browser sends JSON messages via WebRTC; Kit extensions receive them as carb events, manipulate the USD stage, and the updated viewport is streamed back.
+
+### Architecture
+
+```
+Browser (React)                          Kit App (Python extensions)
+─────────────────                        ──────────────────────────
+WaypointPanel.tsx                        my_company.waypoint_nav
+  click button                             ← teleportToWaypoint message
+  → sends teleportToWaypoint               sets vp_api.camera_path to waypoint camera
+  ← receives waypointsList                 → sends waypointsList on connect
+
+TravelOverlay.tsx                        my_company.click_travel
+  click on floor                           ← travelClick message (ndc_x, ndc_y)
+  → sends travelClick                      ray casts to ground plane
+  ← receives travelResult                  animates camera xformOp:translate
+                                           → sends travelResult
+
+StreamOnlyWindow.tsx
+  routes all messages through AppStream.sendMessage()
+  receives custom events via handleCustomEvent callback
+```
+
+### WebRTC messaging protocol
+
+All messages are JSON strings sent via `AppStream.sendMessage()` in the browser and received as carb events in Kit. The format is:
+
+```json
+{ "event_type": "<name>", "payload": { ... } }
+```
+
+**Browser → Kit messages:**
+
+| Event | Payload | Handler |
+|-------|---------|---------|
+| `requestWaypoints` | `{}` | `waypoint_nav._on_request_waypoints` |
+| `teleportToWaypoint` | `{ "camera_path": "/Waypoints/Lobby" }` | `waypoint_nav._on_teleport_request` |
+| `enableTravelMode` | `{}` | `click_travel._on_enable` |
+| `disableTravelMode` | `{}` | `click_travel._on_disable` |
+| `travelClick` | `{ "ndc_x": 0.5, "ndc_y": 0.7 }` | `click_travel._on_travel_click` |
+
+**Kit → Browser messages:**
+
+| Event | Payload | Handled in |
+|-------|---------|------------|
+| `waypointsList` | `{ "waypoints": [{ "name": "Lobby", "path": "/Waypoints/Lobby" }, ...] }` | `StreamOnlyWindow._handleCustomEvent` |
+| `travelResult` | `{ "success": true, "message": "Traveling" }` | `StreamOnlyWindow._handleCustomEvent` |
+| `travelModeState` | `{ "enabled": true }` | `StreamOnlyWindow._handleCustomEvent` |
+
+### How Kit extensions register for messages
+
+Both extensions follow the same pattern for WebRTC message registration:
+
+```python
+from carb.eventdispatcher import get_eventdispatcher
+import omni.kit.livestream.messaging as messaging
+
+# 1. Register outgoing event types so the messaging bridge knows to forward them
+messaging.register_event_type_to_send("waypointsList")
+omni.kit.app.register_event_alias(
+    carb.events.type_from_string("waypointsList"), "waypointsList"
+)
+
+# 2. Register incoming event observers
+ed = get_eventdispatcher()
+ed.observe_event(
+    observer_name="WaypointNav:requestWaypoints",
+    event_name="requestWaypoints",
+    on_event=self._on_request_waypoints,
+)
+
+# 3. Dispatch outgoing events (received by browser as custom events)
+get_eventdispatcher().dispatch_event(
+    "waypointsList",
+    payload={"waypoints": self._waypoints},
+)
+```
+
+Both `register_event_alias` (maps carb event ID to string name) and `register_event_type_to_send` (tells the livestream bridge to forward dispatched events to the browser) are required for bidirectional messaging.
+
 ## Waypoint Navigation
 
-The `my_company.waypoint_nav` extension renders a floating "Waypoints" panel in the top-left of the viewport. Each button teleports the camera to a predefined location in the scene. Because the panel is rendered inside the Kit viewport, it is streamed via WebRTC and is clickable in the browser — no web-side code changes needed.
+The `my_company.waypoint_nav` extension scans the USD stage for Camera prims under a `/Waypoints` scope. It sends the list to the browser, which renders a floating panel. Clicking a waypoint button tells Kit to switch the active viewport camera to that waypoint's Camera prim.
 
-### How it works
+### How waypoint teleport works
 
-1. The extension scans the USD stage for **Camera prims** under a `/Waypoints` scope
-2. For each camera found, it creates a styled button in an `omni.ui.Window` overlay
-3. Clicking a button copies that waypoint camera's translate, rotation, and focal length onto the active viewport camera
+The key design decision: **waypoints switch the viewport camera path** rather than copying transforms.
 
-The extension auto-discovers cameras on startup and whenever a new stage is opened. No hardcoded waypoint lists — the scene file is the single source of truth.
+Kit's `omni.kit.manipulator.camera` continuously overwrites `xformOp:translate` and `xformOp:rotateXYZ` on the active camera each frame. Writing those ops directly from extension code gets stomped immediately. Instead, `waypoint_nav` sets `vp_api.camera_path` to point at the waypoint's Camera prim, which the manipulator respects because it now renders from a completely different prim:
 
-### Adding waypoints to a scene (editing the USDA)
+```python
+def _teleport_to(self, camera_path: str):
+    vp_api = get_active_viewport()
+    vp_api.camera_path = camera_path  # e.g. "/Waypoints/Lobby"
+```
+
+This means each waypoint camera prim in the USD scene is a real camera that the viewport renders through directly — not just a data container for position/rotation.
+
+### Adding waypoints to a scene
 
 Create a `Scope` named `Waypoints` at the root of your scene, then add `Camera` prims inside it:
 
@@ -437,8 +538,6 @@ def Scope "Waypoints"
 | `xformOp:rotateXYZ` | Camera orientation `(pitch, yaw, roll)` in degrees | `(-5, 180, 0)` = slightly down, facing back |
 | `focalLength` | Field of view (smaller = wider) | `15` = ultrawide, `24` = normal, `50` = telephoto |
 
-Add or remove as many cameras as needed. The extension picks up all of them automatically.
-
 ### Adding waypoints visually in the Composer (recommended)
 
 Easier than guessing coordinates:
@@ -451,18 +550,6 @@ Easier than guessing coordinates:
 6. Drag the camera under `/Waypoints` in the Stage panel
 7. Rename it descriptively (e.g., `Lobby`, `Loading_Dock`, `Roof_View`)
 8. Repeat for each waypoint, then save the scene
-
-### Using waypoints with a new scene
-
-No code changes are needed. Just:
-
-1. Add a `/Waypoints` scope with Camera prims to your new scene (using either method above)
-2. Update the scene path in the kit file:
-   ```toml
-   [settings.app]
-   auto_load_usd = "C:/path/to/your/new_scene.usd"
-   ```
-3. Rebuild and launch: `.\repo.bat build` then `.\repo.bat launch my_company.my_viewer_streaming.kit -- --no-window`
 
 ### Extension structure
 
@@ -477,15 +564,194 @@ my_company.waypoint_nav/
 
 Registered in the viewer streaming kit file with `{ order = 900 }` so it loads before `viewport_lock` (order 1000) but after the viewport window is created.
 
-### Current waypoints in `warehouse.usda`
+## Click-to-Travel
 
-| Waypoint | Position | Rotation | Focal Length | Description |
-|----------|----------|----------|-------------|-------------|
-| Overview | (6700, 7000, 11200) | (-28, 30, 0) | 18mm | Elevated wide shot of entire warehouse |
-| Entrance | (200, 250, -800) | (-5, 180, 0) | 24mm | Ground level looking into entrance |
-| Floor Center | (120, 200, -180) | (0, 90, 0) | 18mm | Inside warehouse at floor level |
-| Roof View | (300, 2500, 400) | (-70, 45, 0) | 15mm | Bird's-eye overhead view |
-| Corner Rail | (-200, 180, 200) | (-10, -30, 0) | 35mm | Close-up of corner railing |
+The `my_company.click_travel` extension lets the user click on the floor in the browser to walk there. The browser captures the click's normalized screen position and sends it to Kit, which casts a ray from the camera through that point, intersects it with a ground plane, and animates the camera translation to the hit location.
+
+### How click-to-travel works
+
+1. User clicks "Travel Mode" button in browser → sends `enableTravelMode` to Kit
+2. `TravelOverlay` renders over the stream, capturing all mouse events
+3. User clicks on the floor → overlay computes NDC coordinates (0-1 range) and sends `travelClick`
+4. Kit's `_on_travel_click` handler:
+   - Reads the active camera's aperture, focal length, and world transform
+   - Builds a world-space ray from the NDC point
+   - Intersects the ray with the ground plane at `GROUND_Y` (default 0.0)
+   - If the ray hits the ground and points downward, starts an async animation
+5. `_animate_to` lerps `xformOp:translate` over `TRAVEL_DURATION` seconds using cubic ease-in-out
+6. Kit dispatches `travelResult` back to the browser (success/failure)
+
+### Configurable constants
+
+These are at the top of `click_travel/extension.py` and should be adjusted per scene:
+
+| Constant | Default | What it controls |
+|----------|---------|-----------------|
+| `GROUND_Y` | `0.0` | Y-coordinate of the walkable ground plane |
+| `EYE_HEIGHT` | `200.0` | Camera height above ground (in scene units — 200 = 2m at `metersPerUnit=0.01`) |
+| `TRAVEL_DURATION` | `0.55` | Animation duration in seconds |
+| `MAX_TRAVEL_DISTANCE` | `50000.0` | Maximum ray-ground intersection distance (rejects clicks that are too far) |
+| `COI_DISTANCE` | `1000.0` | Center-of-interest distance set after animation (affects orbit behavior) |
+| `START_TRANSLATE` | `(120, 200, -180)` | Camera starting position on app launch |
+| `START_ROTATE` | `(0, 90, 0)` | Camera starting rotation on app launch |
+
+These can also be overridden via carb settings in the `.kit` file:
+
+```toml
+[settings.app.click_travel]
+ground_y = 0.0
+eye_height = 200.0
+duration = 0.55
+```
+
+### Extension structure
+
+```
+my_company.click_travel/
+├── config/extension.toml     # Declares deps on omni.kit.viewport.window, omni.usd
+├── premake5.lua              # Links into build
+└── my_company/click_travel/
+    ├── __init__.py
+    └── extension.py          # ClickTravelExtension class
+```
+
+## Web Viewer Modifications
+
+The browser-side code lives in the **web-viewer-sample** repository (separate from kit-app-template). The following files were added or modified:
+
+### Files added
+
+| File | Purpose |
+|------|---------|
+| `src/WaypointPanel.tsx` | React component: collapsible panel with waypoint teleport buttons |
+| `src/WaypointPanel.css` | Glassmorphism styling for the waypoint panel |
+| `src/TravelMode.tsx` | React components: `TravelOverlay` (click-to-move cursor) and `TravelToggle` (mode button) |
+| `src/TravelMode.css` | Styling for travel overlay, directional arrow, ripple feedback, toggle button |
+
+### Files modified
+
+| File | Changes |
+|------|---------|
+| `src/StreamOnlyWindow.tsx` | Added state management for waypoints and travel mode; routes all messages through `AppStream.sendMessage`; handles incoming custom events from Kit |
+| `stream.config.json` | Fixed `signalingPort` from `49101` to `49100` to match Kit app |
+
+### StreamOnlyWindow message routing
+
+`StreamOnlyWindow.tsx` is the central hub. It:
+
+1. On stream start, sends `requestWaypoints` to Kit (with a 3-second retry poll until waypoints arrive)
+2. Receives `waypointsList` from Kit and populates the `WaypointPanel`
+3. When a waypoint button is clicked, sends `teleportToWaypoint` with the camera path
+4. When travel mode is toggled, sends `enableTravelMode` / `disableTravelMode`
+5. When the travel overlay is clicked, sends `travelClick` with NDC coordinates
+6. Receives `travelResult` and `travelModeState` from Kit for state sync
+
+### TravelOverlay behavior
+
+When travel mode is active, a transparent overlay (`z-index: 60`) covers the stream:
+
+- **Mouse move**: shows a directional arrow cursor that points from the viewport center toward the mouse position
+- **Left click**: computes NDC coordinates from the click position, sends `travelClick`, and shows a green ripple animation (or red flash if the click is above the horizon line at NDC Y < 0.35)
+- **Right click**: prevented (context menu suppressed)
+- **Mouse leave**: hides the cursor
+
+The overlay has `cursor: none` so the native cursor is hidden; the directional arrow SVG follows the mouse instead.
+
+## Complete Workflow for a New Scene
+
+Follow these steps to set up waypoint navigation and click-to-travel for a new scene. No extension code changes are needed — only the USD scene and a few config values.
+
+### Step 1: Build the scene
+
+Open the Composer and build your scene:
+
+```powershell
+.\repo.bat launch usc_composer.kit
+```
+
+Save the scene as a `.usda` file (e.g., `C:/Scenes/my_scene.usda`).
+
+### Step 2: Add waypoint cameras
+
+In the Composer, with your scene open:
+
+1. Navigate the viewport to the first location you want as a waypoint
+2. **Create > Camera** — this places a camera at the exact current view
+3. In the Stage panel, create a root-level Scope named `Waypoints` (**Create > Scope**)
+4. Drag the new camera under `/Waypoints`
+5. Rename it descriptively (e.g., `Lobby`, `Conference_Room`, `Entrance`). Underscores become spaces in the UI.
+6. Repeat for each waypoint
+7. **File > Save**
+
+Alternatively, add cameras directly in the `.usda` text file (see "Adding waypoints to a scene" above).
+
+### Step 3: Determine ground plane and eye height
+
+In the Composer, select a floor mesh and check its Y position in the Property panel. This is your `GROUND_Y`. Your `EYE_HEIGHT` should be approximately 170–200 in centimeter-unit scenes (1.7–2.0 meters).
+
+### Step 4: Set the scene path
+
+In `source/apps/my_company.my_viewer_streaming.kit`:
+
+```toml
+[settings.app]
+content.emptyStageOnStart = false
+auto_load_usd = "C:/Scenes/my_scene.usda"
+```
+
+Use an absolute path with forward slashes.
+
+### Step 5: Adjust click-to-travel constants
+
+In `source/extensions/my_company.click_travel/my_company/click_travel/extension.py`, update the constants at the top of the file:
+
+```python
+GROUND_Y = 0.0          # Y of the walkable floor (check in Composer)
+EYE_HEIGHT = 200.0       # camera height above ground (scene units)
+START_TRANSLATE = Gf.Vec3d(120, 200, -180)  # starting camera position
+START_ROTATE = Gf.Vec3f(0, 90, 0)           # starting camera rotation (pitch, yaw, roll)
+```
+
+Set `START_TRANSLATE` to one of your waypoint camera positions so the viewer starts at a sensible location.
+
+### Step 6: Build and launch
+
+```powershell
+.\repo.bat build
+.\repo.bat launch my_company.my_viewer_streaming.kit -- --no-window
+```
+
+Wait for `app ready` in the console.
+
+### Step 7: Start the web viewer
+
+In a separate terminal:
+
+```powershell
+cd path\to\web-viewer-sample\web-viewer-sample
+npm run dev
+```
+
+Open `http://localhost:5173` in a Chromium browser.
+
+### Step 8: Verify
+
+1. The waypoint panel should appear in the top-left with buttons for each camera under `/Waypoints`
+2. Clicking a waypoint button should instantly switch the view to that camera
+3. Clicking "Travel Mode" should show the directional arrow cursor
+4. Clicking on the floor in travel mode should animate the camera to that spot
+
+### Checklist for new scenes
+
+- [ ] `/Waypoints` scope exists at root with Camera prims inside
+- [ ] Each Camera has `xformOp:translate`, `xformOp:rotateXYZ`, `xformOpOrder`, `focalLength`
+- [ ] `auto_load_usd` in the kit file points to the correct absolute path
+- [ ] `content.emptyStageOnStart = false` in the kit file
+- [ ] `GROUND_Y` in `click_travel/extension.py` matches the actual floor Y
+- [ ] `EYE_HEIGHT` is appropriate for the scene scale (200 for cm scenes, 2.0 for meter scenes)
+- [ ] `START_TRANSLATE` / `START_ROTATE` match a sensible starting viewpoint
+- [ ] `signalingPort` in `web-viewer-sample/stream.config.json` is `49100`
+- [ ] Kit app is rebuilt after any extension code changes (`.\repo.bat build`)
 
 ## Modifying the Viewer
 
@@ -543,13 +809,42 @@ Get-Process | Where-Object { $_.ProcessName -match "kit" } | Stop-Process -Force
 
 Then relaunch the viewer streaming app, **close the browser tab entirely** (don't just refresh), open a new one, and reconnect. The old WebRTC session can be cached by the browser.
 
+### Browser shows a white screen
+
+The WebRTC handshake failed. Check:
+
+1. **Signaling port mismatch** — `signalingPort` in `web-viewer-sample/stream.config.json` must match the Kit app's port (default `49100`).
+2. **Kit app not running** — wait for `app ready` in the Kit console before connecting.
+3. **Another Kit app using the port** — only one Kit app can use ports 49100/47998. Kill stale Kit processes.
+
 ### Browser shows a black screen
 
 The app is streaming but no scene is loaded. Check these in order:
 
 1. **`content.emptyStageOnStart` is still `true`** — set it to `false` in the kit file.
-2. **`auto_load_usd` path is wrong** — check the Kit console output for `Failed to open` errors. The `${app}` variable resolves to `_build/windows-x86_64/release/apps`, not the repo root. Use an absolute path.
-3. **No `auto_load_usd` set at all** — without this setting the app starts with an empty stage. See "Loading a USD Scene on Startup" above.
+2. **`auto_load_usd` path is wrong** — check the Kit console output for `Failed to open` errors. Use an absolute path.
+3. **No `auto_load_usd` set at all** — without this setting the app starts with an empty stage.
+
+### Waypoint panel is empty
+
+The browser hasn't received the waypoint list from Kit. Check:
+
+1. Kit console should show `[waypoint_nav] Found N waypoints` and `Sent N waypoints to browser` on startup.
+2. If no waypoints found, verify the scene has a `/Waypoints` scope with Camera prims.
+3. The browser polls every 3 seconds until it gets a response — if Kit is slow to start, give it time.
+
+### Travel mode click does nothing
+
+Check Kit console for `[click_travel]` log lines:
+
+- `>>> travelClick received, enabled=True` confirms the message arrived
+- `Ray points upward — ignoring` means the click was above the horizon
+- `No ground hit` means the ray missed the ground plane (check `GROUND_Y`)
+- `Animation aborted: no xformOp:translate` means the active camera doesn't have the expected transform ops
+
+### NVST_R_BUSY errors / stream crashes
+
+The WebRTC stream is being overloaded. Avoid sending too many messages too quickly. If using custom messaging, throttle to no more than ~15 messages per second.
 
 ### Viewport navigation is extremely laggy
 
@@ -559,13 +854,9 @@ The scene is likely using path tracing. See "Performance Optimization for Stream
 
 The RTX renderer is compiling shaders. On first launch this can take 20–30 seconds. Subsequent launches use the shader cache and start faster.
 
-### Extension not found: `my_company.viewport_lock`
+### Extension not found
 
-The extension needs a `premake5.lua` in its folder to be linked into the build. Verify that `source/extensions/my_company.viewport_lock/premake5.lua` exists and run `.\repo.bat build` again.
-
-### Viewport closed during session
-
-This should auto-recover within 2 seconds thanks to the watchdog in `my_company.viewport_lock`. If it does not, restart the Kit app.
+The extension needs a `premake5.lua` in its folder to be linked into the build. Verify it exists and run `.\repo.bat build` again.
 
 ### Build fails with "Link cannot be created" (packman error)
 
@@ -576,19 +867,7 @@ Remove-Item -Recurse -Force _build, _compiler
 .\repo.bat build
 ```
 
-### `repo.bat launch` shows interactive menu error ("NoConsoleScreenBufferError")
-
-Always specify the app name explicitly to skip the interactive picker:
-
-```powershell
-.\repo.bat launch my_company.my_viewer_streaming.kit -- --no-window
-```
-
-The interactive picker uses `prompt_toolkit` which requires a native Windows console and fails in some terminal emulators.
-
 ## Current Configuration (as of April 2026)
-
-This section captures the current working state so future conversations have full context.
 
 ### Active settings in `my_company.my_viewer_streaming.kit`
 
@@ -611,112 +890,37 @@ cd path\to\web-viewer-sample
 npm run dev
 ```
 
-It serves a page at `http://localhost:5173` that connects to the Kit app's WebRTC stream (ports 49100/47998). The web viewer only needs to be running — it auto-discovers the stream on localhost.
+It serves a page at `http://localhost:5173` that connects to the Kit app's WebRTC stream (ports 49100/47998).
 
-### Test scene: `warehouse.usda`
+### Custom extensions
 
-Located at `test-scenes/warehouse.usda`. Contains:
+| Extension | Location | Purpose |
+|-----------|----------|---------|
+| `my_company.viewport_lock` | `source/extensions/my_company.viewport_lock/` | Locks viewport open + auto-loads USD scene via `/app/auto_load_usd` |
+| `my_company.waypoint_nav` | `source/extensions/my_company.waypoint_nav/` | Scans `/Waypoints` cameras, sends list to browser, switches viewport camera on teleport |
+| `my_company.click_travel` | `source/extensions/my_company.click_travel/` | Click-to-travel: ray casts from browser click to ground plane, animates camera to hit location |
 
-- **Isaac Warehouse** — loaded as a payload from `https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/ArchVis/Industrial/Stages/IsaacWarehouse.usd` (downloads on first open)
-- **Corner railing** — also a CDN payload
-- **Dome light** (color temp 6250K, exposure 9) + **Distant light** (color temp 7250K, exposure 12)
-- **Ground plane** with physics collision
-- **Perspective camera** at elevated angle looking toward the warehouse center
-- Scene uses `metersPerUnit = 0.01` (centimeters) and `upAxis = "Y"`
+### Web viewer files
 
-The CDN assets may take a moment to download on first launch. Subsequent launches use the local cache.
+| File | Purpose |
+|------|---------|
+| `src/StreamOnlyWindow.tsx` | Central message hub — routes all Kit↔Browser messages |
+| `src/WaypointPanel.tsx` + `.css` | Waypoint button panel UI |
+| `src/TravelMode.tsx` + `.css` | Travel overlay + toggle button UI |
+| `stream.config.json` | WebRTC connection config (`signalingPort: 49100`) |
 
-### Available Kit apps
+## Known Issues and Workarounds (as of April 21, 2026)
 
-| App | Command | Purpose |
-|-----|---------|---------|
-| `usc_composer.kit` | `.\repo.bat launch usc_composer.kit` | Full Omniverse editor for building scenes (Stage, Property, Content Browser, Create menu) |
-| `my_company.my_editor.kit` | `.\repo.bat launch my_company.my_editor.kit` | Base editor without streaming |
-| `my_company.my_editor_streaming.kit` | `.\repo.bat launch my_company.my_editor_streaming.kit -- --no-window` | Streams the full editor UI (panels + viewport) to browser |
-| `my_company.my_viewer_streaming.kit` | `.\repo.bat launch my_company.my_viewer_streaming.kit -- --no-window` | Streams viewport only (no editor UI) to browser |
+### Camera manipulator conflict with click-to-travel animation
 
-Only one Kit app can use the WebRTC ports (49100/47998) at a time. Kill any running Kit process before launching another: `Get-Process | Where-Object { $_.ProcessName -match "kit" } | Stop-Process -Force`
+Kit's `omni.kit.manipulator.camera` continuously controls the active camera's transform. The `click_travel` animation writes `xformOp:translate` directly, which can be overwritten by the manipulator on the next frame. Waypoints avoid this by switching the entire viewport camera path. Travel animation currently writes to whatever camera is active (including waypoint cameras).
 
-### Custom extensions in this repo
+**Workaround:** If travel animation doesn't move the camera, the manipulator is overriding it. Potential fixes include temporarily disabling the manipulator during animation, or using a viewport camera API that updates the manipulator's internal state.
 
-| Extension | Location | Used by | Purpose |
-|-----------|----------|---------|---------|
-| `my_company.waypoint_nav` | `source/extensions/my_company.waypoint_nav/` | Viewer streaming | Overlay UI with buttons to teleport camera to waypoint locations (see "Waypoint Navigation" above) |
-| `my_company.viewport_lock` | `source/extensions/my_company.viewport_lock/` | Viewer streaming | Locks viewport open + auto-loads USD scene via `/app/auto_load_usd` |
-| `my_company.scene_level_selection` | `extensions/scene_level_selection/` | Composer | UI slider to select scene prims by hierarchy depth |
-| `my_company.snap_to_object` | `source/extensions/my_company.snap_to_object/` | Composer | Snap-to-object tool (has a known `get_keyboard` API error on current Kit SDK) |
-| `my_company.random_mesh_color` | `source/extensions/my_company.random_mesh_color/` | Composer | Randomizes mesh colors |
-| `my_company.random_mesh_texture` | `source/extensions/my_company.random_mesh_texture/` | Composer | Randomizes mesh textures |
-| `my_company.click_travel` | `source/extensions/my_company.click_travel/` | Viewer streaming | Click-to-travel: casts a ray from click point to ground plane, animates camera to hit location |
+### Click-to-travel ground plane is hardcoded
 
-## Known Issues (as of April 21, 2026)
+The ray intersection uses a flat infinite plane at `GROUND_Y`. Scenes with uneven floors, multiple levels, or floor geometry that doesn't align with Y=0 will have incorrect travel destinations. A more robust approach would use USD physics ray casting against actual scene geometry.
 
-The streaming pipeline is functional — the Kit app launches, the WebRTC stream reaches the browser, and the custom UI (waypoint panel, travel mode toggle) renders correctly. However, **none of the scene traversal features actually work**. The camera does not move when waypoint buttons are clicked, and click-to-travel has no visible effect. The problems fall into three categories.
+### Waypoint coordinates must be authored per scene
 
-### 1. Camera manipulator conflict (likely root cause for both features)
-
-Both `waypoint_nav` and `click_travel` move the camera by directly writing `xformOp:translate` and `xformOp:rotateXYZ` on the viewport camera prim (`/OmniverseKit_Persp`). Kit's `omni.kit.manipulator.camera` extension maintains its own internal state for the active camera — center of interest, orbit distance, orientation — and recalculates the camera transform every frame from that state. When extension code writes new xformOp values, the manipulator immediately overwrites them on the next frame update because its internal target hasn't changed.
-
-This is the single most likely reason both features appear to do nothing: the xformOps are being set correctly, but the manipulator stomps them within one frame.
-
-**Evidence:**
-- The code in both extensions is structurally correct (reads waypoint xform, writes to viewport camera xform)
-- The Kit console shows no errors from either extension
-- The camera simply doesn't move — consistent with values being overwritten, not with values failing to be set
-
-**Potential fixes to investigate:**
-- Use the viewport API's `set_camera_target()` / `set_camera_position()` methods instead of raw xformOp writes, so the manipulator's internal state updates too
-- Temporarily disable `omni.kit.manipulator.camera` during teleport/animation, re-enable after
-- Update the manipulator's `omni:kit:centerOfInterest` attribute on the camera prim alongside the translate/rotate, so the manipulator's orbit target matches the new position
-- Use `omni.kit.viewport.utility.frame_viewport_selection()` or similar high-level API that properly notifies the manipulator
-
-### 2. WebRTC messaging may not be delivering events
-
-The browser sends JSON messages via `AppStreamer.sendMessage()` and the Kit side registers event observers via `carb.eventdispatcher`. We have **not confirmed** that messages actually flow in either direction:
-
-- **Browser → Kit:** The web viewer sends `{ event_type: "teleportToWaypoint", payload: { camera_path: "..." } }`. The Kit `omni.kit.livestream.messaging` extension is supposed to parse this JSON and dispatch it as a carb event. But the exact format the messaging bridge expects (field names, nesting) has not been verified against its actual implementation. If the bridge expects a different JSON structure, events would silently be dropped.
-
-- **Kit → Browser:** The waypoint extension dispatches a `waypointsList` event on startup. If the browser never receives this, the waypoint panel would be empty (which the user would see as "waypoints don't work"). The `_onStreamStarted` callback in `StreamOnlyWindow.tsx` sends `requestWaypoints`, but if the initial `waypointsList` push already fired before the browser connected, and the request message doesn't reach Kit, the panel stays empty.
-
-**What to check:**
-- Open browser DevTools console: are there `console.log` messages from `_handleCustomEvent` showing received events?
-- Check Kit log file (`~/.nvidia-omniverse/logs/Kit/My Viewer Streaming/0.1/`) for `[waypoint_nav]` or `[click_travel]` info/warn entries that confirm events were received
-- Add temporary `carb.log_warn()` calls at the top of every event handler to confirm they fire
-
-### 3. Web viewer signaling port was wrong
-
-`stream.config.json` had `signalingPort: 49101` but the Kit app uses port `49100` (configured in the `.kit` file). This was fixed during this session by changing the value to `49100`. Without this fix, the WebRTC handshake fails entirely and the browser shows a white screen with only the locally-rendered React UI (travel toggle, waypoint panel).
-
-**Fixed in:** `web-viewer-sample/web-viewer-sample/stream.config.json`
-
-### 4. Click-to-travel ground plane assumptions may be wrong
-
-The `click_travel` extension hardcodes `GROUND_Y = 0.0` and `EYE_HEIGHT = 200.0` (2 meters in the scene's centimeter units). The ray-ground intersection assumes a flat infinite plane at Y=0. Issues:
-
-- The IsaacWarehouse payload has its own internal geometry — the actual walkable floor surfaces may not align with Y=0 in the composed scene
-- The warehouse Xform is translated to `(122.97, 0, -184.39)`, so the warehouse origin is offset, but floor height should still be near Y=0 if the asset was authored that way
-- The `metersPerUnit = 0.01` (centimeters) means `EYE_HEIGHT = 200.0` = 2 meters, which is reasonable, but only if the ground plane assumption is correct
-
-### 5. Waypoint coordinates are unverified
-
-The five waypoint cameras in `warehouse.usda` were added with manually chosen coordinates. They have not been validated against the actual loaded warehouse geometry:
-
-| Waypoint | Translate | Concern |
-|----------|-----------|---------|
-| Overview | (6700, 7000, 11200) | Very far from warehouse origin — may be outside the loaded geometry entirely |
-| Entrance | (200, 250, -800) | Plausible but unverified against actual entrance location |
-| Floor Center | (120, 200, -180) | Near the warehouse Xform origin — most likely to be correct |
-| Roof View | (300, 2500, 400) | 25 meters up — should be above the warehouse, but the roof height is unknown |
-| Corner Rail | (-200, 180, 200) | Near the CornerRail asset at (54.6, 0, -15.7), but offset significantly |
-
-The coordinates were estimated, not captured from actual viewport positions in the Composer. The recommended workflow is to use the Composer to navigate to each desired view, place cameras there, then copy the resulting transforms into the USDA.
-
-### Summary: what to fix next
-
-| Priority | Issue | Effort |
-|----------|-------|--------|
-| **P0** | Camera manipulator conflict — xformOp writes are overridden | Medium — need to find the right Kit API to move the camera without fighting the manipulator |
-| **P0** | Verify messaging is flowing — add logging on both sides | Low — add console.log / carb.log_warn in handlers |
-| **P1** | Validate waypoint coordinates in the Composer | Low — open scene in Composer, fly to each position, record actual transforms |
-| **P1** | Verify ground plane Y=0 assumption | Low — check in Composer where the warehouse floor mesh actually sits |
-| **Done** | Fix signaling port mismatch (49101 → 49100) | Done |
+The extension auto-discovers Camera prims under `/Waypoints`, but the coordinates must be correct for the specific scene geometry. Use the Composer to place cameras at the exact desired views rather than guessing coordinates.
