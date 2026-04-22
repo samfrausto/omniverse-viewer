@@ -413,10 +413,13 @@ WaypointPanel.tsx                        my_company.waypoint_nav
   ← receives waypointsList                 → sends waypointsList on connect
 
 TravelOverlay.tsx                        my_company.click_travel
-  click on floor                           ← travelClick message (ndc_x, ndc_y)
+  left-click on floor                      ← travelClick message (ndc_x, ndc_y)
   → sends travelClick                      ray casts to ground plane
-  ← receives travelResult                  animates camera xformOp:translate
+  ← receives travelResult                  switches to /TravelCamera, animates translate
                                            → sends travelResult
+  right-drag to look around
+  → sends lookDrag (dx, dy)                ← lookDrag message
+    throttled at 50ms                      rotates active camera's xformOp:rotateXYZ
 
 StreamOnlyWindow.tsx
   routes all messages through AppStream.sendMessage()
@@ -440,6 +443,7 @@ All messages are JSON strings sent via `AppStream.sendMessage()` in the browser 
 | `enableTravelMode` | `{}` | `click_travel._on_enable` |
 | `disableTravelMode` | `{}` | `click_travel._on_disable` |
 | `travelClick` | `{ "ndc_x": 0.5, "ndc_y": 0.7 }` | `click_travel._on_travel_click` |
+| `lookDrag` | `{ "dx": 12.5, "dy": -3.0 }` | `click_travel._on_look_drag` |
 
 **Kit → Browser messages:**
 
@@ -566,20 +570,37 @@ Registered in the viewer streaming kit file with `{ order = 900 }` so it loads b
 
 ## Click-to-Travel
 
-The `my_company.click_travel` extension lets the user click on the floor in the browser to walk there. The browser captures the click's normalized screen position and sends it to Kit, which casts a ray from the camera through that point, intersects it with a ground plane, and animates the camera translation to the hit location.
+The `my_company.click_travel` extension lets the user click on the floor in the browser to walk there. The browser captures the click's normalized screen position and sends it to Kit, which casts a ray from the camera through that point, intersects it with a ground plane, and smoothly animates the camera to the hit location.
 
 ### How click-to-travel works
 
+Like waypoints, click-to-travel uses the **camera-path-switching pattern** to avoid the manipulator conflict. On startup, the extension creates a `/TravelCamera` prim in the USD stage. When the user clicks:
+
 1. User clicks "Travel Mode" button in browser → sends `enableTravelMode` to Kit
-2. `TravelOverlay` renders over the stream, capturing all mouse events
-3. User clicks on the floor → overlay computes NDC coordinates (0-1 range) and sends `travelClick`
+2. `TravelOverlay` renders over the stream, capturing mouse events
+3. User left-clicks on the floor → overlay computes NDC coordinates (0-1 range) and sends `travelClick`
 4. Kit's `_on_travel_click` handler:
    - Reads the active camera's aperture, focal length, and world transform
    - Builds a world-space ray from the NDC point
    - Intersects the ray with the ground plane at `GROUND_Y` (default 0.0)
-   - If the ray hits the ground and points downward, starts an async animation
-5. `_animate_to` lerps `xformOp:translate` over `TRAVEL_DURATION` seconds using cubic ease-in-out
-6. Kit dispatches `travelResult` back to the browser (success/failure)
+   - If the ray hits the ground and points downward:
+     - Copies the current camera's position and rotation onto `/TravelCamera`
+     - Switches `vp_api.camera_path` to `/TravelCamera`
+     - Smoothly animates `/TravelCamera`'s `xformOp:translate` from the current position to the target over `TRAVEL_DURATION` seconds using smoothstep easing
+5. Kit dispatches `travelResult` back to the browser (success/failure)
+
+Because the extension owns `/TravelCamera` and switches to it before animating, the camera manipulator doesn't fight the animation — the same principle that makes waypoints work.
+
+### Right-click look-around in travel mode
+
+The overlay also supports **right-click drag to look around** without leaving travel mode:
+
+1. User right-clicks and drags on the overlay
+2. The overlay accumulates mouse `dx`/`dy` deltas and sends throttled `lookDrag` messages to Kit (every 50ms, ~20fps)
+3. Kit's `_on_look_drag` handler rotates the active camera's `xformOp:rotateXYZ` (pitch and yaw) by the delta scaled by `LOOK_SENSITIVITY`
+4. The directional arrow cursor hides during right-drag and reappears on release
+
+This works because `lookDrag` messages are lightweight (one JSON message every 50ms) and the rotation writes to whichever camera is currently active (`/TravelCamera` or a waypoint camera).
 
 ### Configurable constants
 
@@ -592,6 +613,8 @@ These are at the top of `click_travel/extension.py` and should be adjusted per s
 | `TRAVEL_DURATION` | `0.55` | Animation duration in seconds |
 | `MAX_TRAVEL_DISTANCE` | `50000.0` | Maximum ray-ground intersection distance (rejects clicks that are too far) |
 | `COI_DISTANCE` | `1000.0` | Center-of-interest distance set after animation (affects orbit behavior) |
+| `LOOK_SENSITIVITY` | `0.25` | Degrees of rotation per pixel of mouse drag |
+| `TRAVEL_CAM_PATH` | `"/TravelCamera"` | USD path for the dynamically created travel camera prim |
 | `START_TRANSLATE` | `(120, 200, -180)` | Camera starting position on app launch |
 | `START_ROTATE` | `(0, 90, 0)` | Camera starting rotation on app launch |
 
@@ -601,7 +624,6 @@ These can also be overridden via carb settings in the `.kit` file:
 [settings.app.click_travel]
 ground_y = 0.0
 eye_height = 200.0
-duration = 0.55
 ```
 
 ### Extension structure
@@ -652,10 +674,13 @@ When travel mode is active, a transparent overlay (`z-index: 60`) covers the str
 
 - **Mouse move**: shows a directional arrow cursor that points from the viewport center toward the mouse position
 - **Left click**: computes NDC coordinates from the click position, sends `travelClick`, and shows a green ripple animation (or red flash if the click is above the horizon line at NDC Y < 0.35)
-- **Right click**: prevented (context menu suppressed)
+- **Right-click drag**: initiates look-around mode — accumulates mouse deltas and sends throttled `lookDrag` messages (50ms interval) to Kit; the arrow cursor hides during the drag and reappears on release
+- **Context menu**: suppressed on right click
 - **Mouse leave**: hides the cursor
 
 The overlay has `cursor: none` so the native cursor is hidden; the directional arrow SVG follows the mouse instead.
+
+The look-drag implementation uses `useRef` for stable callback references and registers document-level `mousemove`/`mouseup` listeners to ensure drags continue even when the mouse leaves the overlay bounds.
 
 ## Complete Workflow for a New Scene
 
@@ -898,7 +923,7 @@ It serves a page at `http://localhost:5173` that connects to the Kit app's WebRT
 |-----------|----------|---------|
 | `my_company.viewport_lock` | `source/extensions/my_company.viewport_lock/` | Locks viewport open + auto-loads USD scene via `/app/auto_load_usd` |
 | `my_company.waypoint_nav` | `source/extensions/my_company.waypoint_nav/` | Scans `/Waypoints` cameras, sends list to browser, switches viewport camera on teleport |
-| `my_company.click_travel` | `source/extensions/my_company.click_travel/` | Click-to-travel: ray casts from browser click to ground plane, animates camera to hit location |
+| `my_company.click_travel` | `source/extensions/my_company.click_travel/` | Click-to-travel (ray cast + `/TravelCamera` animation) and right-click look-around via `lookDrag` messages |
 
 ### Web viewer files
 
@@ -911,11 +936,15 @@ It serves a page at `http://localhost:5173` that connects to the Kit app's WebRT
 
 ## Known Issues and Workarounds (as of April 21, 2026)
 
-### Camera manipulator conflict with click-to-travel animation
+### Camera manipulator conflict — solved for waypoints and travel
 
-Kit's `omni.kit.manipulator.camera` continuously controls the active camera's transform. The `click_travel` animation writes `xformOp:translate` directly, which can be overwritten by the manipulator on the next frame. Waypoints avoid this by switching the entire viewport camera path. Travel animation currently writes to whatever camera is active (including waypoint cameras).
+Kit's `omni.kit.manipulator.camera` continuously controls the active camera's transform. Writing `xformOp:translate` or `xformOp:rotateXYZ` directly on the active camera gets overwritten by the manipulator on the next frame.
 
-**Workaround:** If travel animation doesn't move the camera, the manipulator is overriding it. Potential fixes include temporarily disabling the manipulator during animation, or using a viewport camera API that updates the manipulator's internal state.
+**Solution (implemented):** Both waypoints and click-to-travel use the **camera-path-switching** pattern. Instead of writing to the default camera, they switch `vp_api.camera_path` to a camera prim owned by the extension (`/Waypoints/<name>` for waypoints, `/TravelCamera` for travel). Because the manipulator resets its state when the camera path changes, the extension's writes take effect. Travel animation runs on `/TravelCamera` after the switch, so there is no conflict during the smoothstep interpolation.
+
+### Look-drag latency over WebRTC
+
+Right-click look-around works by sending throttled `lookDrag` messages over WebRTC (every 50ms). The total latency is: mouse event → 50ms throttle batch → WebRTC send → Kit receive → USD rotation write → frame render → WebRTC encode → browser decode. At ~100-200ms round-trip, the look-around feels noticeably less responsive than native desktop 3D viewers. Lowering the throttle below 50ms risks `NVST_R_BUSY` stream errors.
 
 ### Click-to-travel ground plane is hardcoded
 
