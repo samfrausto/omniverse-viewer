@@ -1,0 +1,15 @@
+[package]
+title = "Waypoint Navigation"
+version = "0.1.0"
+description = "Overlay UI for teleporting the viewport camera to predefined waypoint cameras in the scene."
+category = "Navigation"
+keywords = ["waypoint", "camera", "navigation", "teleport", "streaming"]
+
+[dependencies]
+"omni.kit.uiapp" = {}
+"omni.kit.viewport.window" = {}
+"omni.usd" = {}
+"omni.kit.livestream.messaging" = {}
+
+[[python.module]]
+name = "my_company.waypoint_nav"

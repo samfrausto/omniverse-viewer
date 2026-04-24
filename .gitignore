@@ -36,5 +36,7 @@ deps/**/user.toml
 
 # Streaming EventTrace
 *.etli
+*.etl
 
-/source
+# Submission artifacts
+snap_to_object_hw_submission.zip

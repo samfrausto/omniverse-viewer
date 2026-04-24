@@ -1,0 +1,16 @@
+[package]
+title = "Click-to-Travel Navigation"
+version = "0.1.0"
+description = "Google Maps-style click-to-travel: click on the ground to fly the camera there with a smooth rush animation."
+category = "Navigation"
+keywords = ["travel", "camera", "navigation", "click", "streaming"]
+
+[dependencies]
+"omni.kit.uiapp" = {}
+"omni.kit.viewport.window" = {}
+"omni.kit.viewport.utility" = {}
+"omni.usd" = {}
+"omni.kit.livestream.messaging" = {}
+
+[[python.module]]
+name = "my_company.click_travel"

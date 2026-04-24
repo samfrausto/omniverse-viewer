@@ -1,0 +1,180 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# Viewport-only streaming app — streams just the 3D render, no editor UI.
+# Launch with: .\repo.bat launch my_company.my_viewer_streaming.kit -- --no-window
+
+[package]
+title = "My Viewer Streaming"
+version = "0.1.0"
+description = "Viewport-only streaming — no editor panels, pure render view."
+keywords = ["experience", "app", "dev", "streaming", "viewer"]
+
+[dependencies]
+"omni.anim.curve.core" = {}
+"omni.anim.timeline" = {}
+"omni.graph.action" = {}
+"omni.graph.nodes" = {}
+"omni.graph.scriptnode" = {}
+"omni.graph.ui_nodes" = {}
+"omni.hydra.rtx" = {}
+"omni.hydra.usdrt_delegate" = {}
+"omni.kit.livestream.app" = {}
+"omni.kit.livestream.messaging" = {}
+"omni.kit.manipulator.camera" = {}
+"omni.kit.manipulator.selection" = {}
+"omni.kit.renderer.core" = {}
+"omni.kit.stage_template.core" = {}
+"omni.kit.uiapp" = {}
+"omni.kit.viewport.utility" = {}
+"omni.kit.viewport.window" = {}
+"omni.no_code_ui.bundle" = {}
+"omni.kit.sequencer.core" = {}
+"usdrt.scenegraph" = {}
+"my_company.click_travel" = { order = 800 }
+"my_company.waypoint_nav" = { order = 900 }
+"my_company.viewport_lock" = { order = 1000 }
+
+# Prevent persistent user config from previous apps restoring editor panels
+[settings.app.settings]
+persistent = false
+loadUserConfig = false
+
+[settings.app]
+fastShutdown = true
+name = "My Viewer Streaming"
+renderer.resolution.width = 1280
+renderer.resolution.height = 720
+window.width = 1280
+window.height = 720
+window.title = "My Viewer Streaming"
+content.emptyStageOnStart = false
+auto_load_usd = "C:/Users/ACADstudent/Downloads/kit-app-template/kit-app-template/test-scenes/warehouse.usda"
+livestream.allowResize = 1
+livestream.skipCapture = 1
+
+# Viewport fills the entire window
+[settings.persistent.app]
+viewport.autoFrame.mode = "first_open"
+viewport.defaults.tickRate = 60
+viewport.noPadding = true
+
+[settings.app.viewport.defaults]
+fillViewport = true
+guide.grid.visible = false
+guide.axis.visible = false
+hud.visible = false
+scene.cameras.visible = false
+scene.lights.visible = false
+
+# Hide the main menu bar and status bar
+[settings.exts."omni.kit.mainwindow"]
+showMenuBar = false
+showStatusBar = false
+
+[settings]
+renderer.enabled = "rtx"
+renderer.multiGpu.enabled = true
+rendergraph.maxFramesInFlight = 2
+rtx.post.aa.op = 3
+rtx.verifyDriverVersion.enabled = false
+rtx-transient.dlssg.enabled = false
+rtx-transient.resourcemanager.enableTextureStreaming = true
+
+# Force RTX Real-Time (rasterization) instead of path tracing for interactive speed
+rtx.rendermode = "RaytracedLighting"
+rtx.directLighting.sampledLighting.enabled = false
+# Reduce reflection/GI bounces for speed
+rtx.reflections.maxReflectionBounces = 1
+rtx.indirectDiffuse.enabled = true
+# DLSS for free performance (upscales from lower internal res)
+rtx.post.dlss.execMode = 1
+rtx-transient.post.dlss.internalUpscaleMode = 77000
+
+[settings.exts."omni.kit.renderer.core"]
+present.enabled = true
+present.presentAfterRendering = true
+
+[settings.exts."omni.kit.window.viewport"]
+showContextMenu = false
+
+[settings.exts."omni.appwindow"]
+listenF11 = false
+listenF7 = false
+
+# WebRTC streaming
+[settings.exts."omni.kit.livestream.app".primaryStream]
+publicIp = "127.0.0.1"
+signalPort = 49100
+streamPort = 47998
+targetFps = 30
+streamType = "webrtc"
+
+# Extension discovery
+[settings.app.extensions]
+registryEnabled = true
+supportedTargets.platform = []
+
+exclude = [
+    "omni.kit.developer.bundle",
+    "omni.kit.widget.cache_indicator",
+    "omni.kit.window.console",
+    "omni.kit.window.content_browser",
+    "omni.kit.window.property",
+    "omni.kit.window.stage",
+    "omni.kit.window.status_bar",
+    "omni.kit.menu.file",
+    "omni.kit.menu.edit",
+    "omni.kit.menu.create",
+    "omni.kit.menu.common",
+]
+
+[settings.app.exts]
+folders.'++' = [
+    "${app}/../exts",
+    "${app}/../apps",
+    "${app}/../extscache",
+]
+
+[settings.app.file]
+ignoreUnsavedOnExit = true
+
+[settings.app."omni.graph.scriptnode"]
+opt_in = true
+
+
+
+
+########################################################################################################################
+# BEGIN GENERATED PART (Remove from 'BEGIN' to 'END' to regenerate)
+########################################################################################################################
+
+# Kit SDK Version: 109.0.2+production.256998.bb24931b.gl
+
+# Version lock for all dependencies:
+[settings.app.exts]
+enabled = [
+	"omni.anim.curve.core-1.5.3",
+	"omni.anim.timeline-109.0.1",
+	"omni.graph.action-2.0.0",
+	"omni.graph.action_nodes-2.0.3",
+	"omni.graph.action_nodes_core-2.0.1",
+	"omni.graph.nodes-2.1.6",
+	"omni.graph.nodes_core-2.0.3",
+	"omni.graph.scriptnode-2.1.2",
+	"omni.graph.ui_nodes-2.0.4",
+	"omni.kit.data2ui.core-1.1.4",
+	"omni.kit.data2ui.usd-1.1.4",
+	"omni.kit.livestream.app-9.0.0",
+	"omni.kit.livestream.core-9.0.0",
+	"omni.kit.livestream.messaging-1.3.0",
+	"omni.kit.livestream.webrtc-9.1.1",
+	"omni.kit.sequencer.core-108.1.1",
+	"omni.kit.sequencer.usd-108.1.1",
+	"omni.no_code_ui.bundle-1.1.4",
+	"omni.usd.schema.sequence-3.1.2",
+]
+
+########################################################################################################################
+# END GENERATED PART
+########################################################################################################################

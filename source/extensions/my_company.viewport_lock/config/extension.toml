@@ -1,0 +1,10 @@
+[package]
+version = "0.1.0"
+title = "Viewport Lock"
+description = "Keeps the viewport window always open and non-closable for streaming."
+
+[dependencies]
+"omni.kit.viewport.window" = {}
+
+[[python.module]]
+name = "my_company.viewport_lock"
